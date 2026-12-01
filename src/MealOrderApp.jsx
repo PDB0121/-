@@ -170,6 +170,8 @@ const fileStamp = (d = new Date()) => {
 /* ---------------- 表單截止時間 ---------------- */
 const deadlinePassed = (f, now) => !!f.deadline && now >= Date.parse(f.deadline);
 const formClosed = (f, now) => !!f.closed || deadlinePassed(f, now);
+// 按了 PASS（這次不訂）的人記在 form.passes，不算訂單、不扣款；萬一同一人又有訂單，以訂單為準
+const formPasses = (f) => (f.passes || []).filter((p) => !f.orders.some((o) => o.userId === p.userId));
 
 // 每秒更新一次的「現在時間」（伺服器時間），讓截止時間一到畫面就自動鎖定
 function useNow() {
@@ -463,6 +465,49 @@ function toCsv(rows) {
     const v = c === null || c === undefined ? "" : String(c);
     return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
   }).join(",")).join("\n");
+}
+
+// 貼到試算表用（欄位以 Tab 分隔）。品項、備註是大家自己打的：開頭是 = + - @ 的前面補一個 '，免得被當成公式執行
+function toSheetText(rows) {
+  return rows.map((r) => r.map((c) => {
+    if (typeof c === "number") return String(c);
+    const v = String(c ?? "").replace(/[\t\r\n]+/g, " ");
+    return /^\s*[=+\-@]/.test(v) ? `'${v}` : v;
+  }).join("\t")).join("\n");
+}
+
+/* 輸出到 Google 試算表：先把表格複製起來，再開一份新的試算表讓使用者貼上 */
+function SheetsButton({ text }) {
+  const [copied, setCopied] = useState(null); // null＝視窗沒開；true / false＝有沒有自動複製成功
+  return (
+    <>
+      <Btn variant="quiet" size="sm" onClick={async () => setCopied(await copyText(text))}>
+        <ExternalLink size={14} />輸出到 Google 試算表
+      </Btn>
+      <Modal open={copied !== null} onClose={() => setCopied(null)} title="輸出到 Google 試算表">
+        {copied ? (
+          <p className="text-sm leading-relaxed text-stone-600">表格已經複製好了。</p>
+        ) : (
+          <>
+            <p className="mb-3 text-sm text-stone-500">瀏覽器擋下了自動複製，請先全選下面的內容複製。</p>
+            <textarea readOnly value={text} rows={8} onFocus={(e) => e.target.select()}
+              className="w-full rounded-lg border border-stone-300 bg-stone-50 p-3 font-mono text-sm text-stone-800" />
+          </>
+        )}
+        <ol className="mt-3 list-decimal space-y-1 pl-5 text-sm leading-relaxed text-stone-600">
+          <li>按下面的按鈕，開一份新的試算表（需要登入 Google）。</li>
+          <li>點左上角第一格，按 Ctrl+V 貼上（Mac 按 ⌘V，手機長按選「貼上」）。</li>
+        </ol>
+        <div className="mt-5 flex justify-end gap-2">
+          <Btn variant="quiet" onClick={() => setCopied(null)}>關閉</Btn>
+          <a href="https://sheets.new" target="_blank" rel="noopener noreferrer"
+            className="inline-flex items-center gap-2 rounded-lg mo-btn-solid mo-focus-btn px-4 py-2.5 text-sm font-medium">
+            <ExternalLink size={14} />開啟新的試算表
+          </a>
+        </div>
+      </Modal>
+    </>
+  );
 }
 
 /* ---------------- 品項編輯（新增表單與事後修改共用） ---------------- */
@@ -907,7 +952,7 @@ function AdminForms({ forms, saveForms, onOpen }) {
                           : <span className="shrink-0 rounded-md mo-chip-solid px-2 py-0.5 text-xs">收單中</span>}
                     </div>
                     <p className="mt-1 text-sm text-stone-500 tabular-nums">
-                      {f.date}　{f.orders.length} 人已填　合計 {money(total)}
+                      {f.date}　{f.orders.length} 人已填{formPasses(f).length > 0 && `　${formPasses(f).length} 人 PASS`}　合計 {money(total)}
                     </p>
                     {f.deadline && !f.settled && (
                       <p className="mt-0.5 text-xs text-stone-400">
@@ -1106,8 +1151,7 @@ function AdminFormDetail({ form, users, balances, onBack, forms, saveForms, onRe
     ...stats.map((s) => [s.name, s.note, s.qty, s.price, s.qty * s.price, s.who.join(" ")]),
     ["合計", "", stats.reduce((n, s) => n + s.qty, 0), "", total, ""],
   ];
-  const statsTsv = statsRows.map((r) => r.join("\t")).join("\n");
-  const statsCsv = toCsv(statsRows);
+  const statsTsv = toSheetText(statsRows);
 
   const isClosed = formClosed(form, now);
   const isPastDeadline = deadlinePassed(form, now);
@@ -1206,6 +1250,11 @@ function AdminFormDetail({ form, users, balances, onBack, forms, saveForms, onRe
           <div className="min-w-0 flex-1">
             <h2 className="text-xl font-semibold tracking-tight">{form.title}</h2>
             <p className="mt-1 text-sm text-stone-500 tabular-nums">{form.date}　{form.orders.length} 人已填</p>
+            {formPasses(form).length > 0 && (
+              <p className="mt-0.5 text-sm text-stone-500">
+                PASS（這次不訂）{formPasses(form).length} 人：{formPasses(form).map((p) => users.find((u) => u.id === p.userId)?.name || p.userName).join("、")}
+              </p>
+            )}
             {form.link && <div className="mt-2"><FormLink href={form.link} /></div>}
             {!form.settled && (form.closed || form.deadline) && (
               <p className="mt-0.5 text-sm text-stone-500">
@@ -1245,10 +1294,8 @@ function AdminFormDetail({ form, users, balances, onBack, forms, saveForms, onRe
         <div className="mb-3 flex flex-wrap gap-2">
           <CopyButton variant="accent" size="sm" label="複製品項統計（打電話用）" text={phoneText}
             filename={`${form.title}-${form.date}.txt`} />
-          <CopyButton label="複製成表格" text={statsTsv} filename={`${form.title}-${form.date}-品項統計.csv`} mime="text/csv" />
-          <Btn variant="quiet" size="sm" onClick={() => downloadText(`${form.title}-${form.date}-品項統計.csv`, statsCsv, "text/csv")}>
-            <Download size={14} />下載 CSV
-          </Btn>
+          <CopyButton label="複製成表格" text={statsTsv} />
+          <SheetsButton text={statsTsv} />
         </div>
       )}
 
@@ -2454,6 +2501,7 @@ function UserForms({ forms, me, onOpen }) {
         <div className="space-y-3">
           {open.map((f) => {
             const o = mine(f);
+            const passed = formPasses(f).some((p) => p.userId === me.id);
             return (
               <button key={f.id} onClick={() => onOpen(f.id)}
                 className="block w-full rounded-xl border border-stone-200 bg-white p-4 text-left mo-hover-border">
@@ -2463,7 +2511,9 @@ function UserForms({ forms, me, onOpen }) {
                     ? <span className="rounded-md bg-stone-200 px-2 py-0.5 text-xs text-stone-600">已截止</span>
                     : o
                       ? <span className="rounded-md bg-stone-200 px-2 py-0.5 text-xs text-stone-700">已填 {money(o.total)}</span>
-                      : <span className="rounded-md mo-btn-accent px-2 py-0.5 text-xs font-medium">還沒填</span>}
+                      : passed
+                        ? <span className="rounded-md bg-stone-200 px-2 py-0.5 text-xs text-stone-700">已 PASS</span>
+                        : <span className="rounded-md mo-btn-accent px-2 py-0.5 text-xs font-medium">還沒填</span>}
                 </div>
                 <p className="mt-1 text-sm text-stone-500 tabular-nums">{f.date}　{f.items.length} 個品項</p>
                 {f.deadline && (
@@ -2487,7 +2537,7 @@ function UserForms({ forms, me, onOpen }) {
                 <div key={f.id} className="flex items-center gap-3 rounded-lg border border-stone-200 bg-white px-4 py-3 text-sm">
                   <span className="flex-1 truncate">{f.title}</span>
                   <span className="text-stone-400 tabular-nums">{f.date}</span>
-                  <span className="tabular-nums text-stone-600">{o ? money(o.total) : "未參加"}</span>
+                  <span className="tabular-nums text-stone-600">{o ? money(o.total) : formPasses(f).some((p) => p.userId === me.id) ? "PASS" : "未參加"}</span>
                 </div>
               );
             })}
@@ -2538,6 +2588,7 @@ function OrderEditor({ form, me, forms, saveForms, onBack, balance, unsavedRef }
   if (!form) return <Empty icon={FileText} title="找不到這張表單" action={<Btn onClick={onBack}>返回</Btn>} />;
 
   const total = lines.reduce((s, l) => s + l.qty * l.price, 0);
+  const passed = formPasses(form).some((p) => p.userId === me.id);
 
   const addLine = (item) => {
     setSaved(false);
@@ -2578,7 +2629,7 @@ function OrderEditor({ form, me, forms, saveForms, onBack, balance, unsavedRef }
     const next = fresh.forms.map((f) => {
       if (f.id !== form.id) return f;
       const others = f.orders.filter((o) => o.userId !== me.id);
-      return { ...f, orders: [...others, order] };
+      return { ...f, orders: [...others, order], passes: (f.passes || []).filter((p) => p.userId !== me.id) };
     });
     if (!(await saveForms(next, fresh.forms))) {
       setSaved(false);
@@ -2605,6 +2656,46 @@ function OrderEditor({ form, me, forms, saveForms, onBack, balance, unsavedRef }
     }
     unsavedRef.current = false; // 剛剛已經確認取消訂餐，返回時不用再問一次
     onBack();
+  };
+
+  // PASS 按鈕：沒 PASS 時按下記為這次不訂（並移除自己的訂單）；已經 PASS 時再按一次取消
+  const togglePass = async () => {
+    const cancel = passed;
+    if (!cancel && (existing || lines.length > 0)) {
+      const ok = await askConfirm({
+        title: "這次不訂（PASS）？",
+        body: existing ? "你在這張表單的訂單會取消。" : "你剛剛選的餐點會清掉。",
+        danger: true, confirmLabel: "確定 PASS",
+      });
+      if (!ok) return;
+    }
+    const fresh = await fetchFresh();
+    if (!fresh) return;
+    const f = fresh.forms.find((x) => x.id === form.id);
+    if (!f) return askNotice("找不到這張表單", "這張表單可能已經被刪除了，請返回重新整理。");
+    if (f.closed || f.settled || deadlinePassed(f, serverNow())) {
+      return askNotice(f.settled ? "表單已經結算" : "已經截止收單了", "現在不能再更改，要更動請找管理員。");
+    }
+    const freshMine = f.orders.find((o) => o.userId === me.id);
+    if (!cancel && freshMine && (freshMine.adminEditedAt || "") !== loadedAdminEdit.current) {
+      return askNotice("管理員剛修改過你的訂單", "這次沒有記錄 PASS，避免蓋掉管理員的修改。請按「所有表單」返回，再重新進來確認內容。");
+    }
+    const others = (f.passes || []).filter((p) => p.userId !== me.id);
+    const changed = cancel
+      ? { ...f, passes: others }
+      : {
+        ...f,
+        orders: f.orders.filter((o) => o.userId !== me.id),
+        passes: [...others, { userId: me.id, userName: me.name, ts: new Date().toISOString() }],
+      };
+    if (!(await saveForms(fresh.forms.map((x) => (x.id === form.id ? changed : x)), fresh.forms))) {
+      return askNotice(cancel ? "PASS 沒有取消成功" : "PASS 沒有記錄成功", "儲存失敗，請檢查網路後再試一次。");
+    }
+    if (!cancel) {
+      setLines([]); setNote(""); setBaseline(orderSnapshot([], ""));
+      loadedAdminEdit.current = "";
+    }
+    setSaved(false);
   };
 
   const menu = form.items;
@@ -2635,6 +2726,11 @@ function OrderEditor({ form, me, forms, saveForms, onBack, balance, unsavedRef }
         {loadedAdminEdit.current && (
           <p className="mt-3 rounded-lg mo-badge px-3 py-2.5 text-sm">管理員調整過你的訂單內容，下方是調整後的版本。</p>
         )}
+        {passed && (
+          <p className="mt-3 rounded-lg mo-badge px-3 py-2.5 text-sm">
+            {locked ? "你這次是 PASS（不訂）。" : "你這次按了 PASS（不訂）。改變心意的話，點菜單選好再送出訂單就可以。"}
+          </p>
+        )}
       </div>
 
       {form.link && <div className="mb-5"><FormLink href={form.link} /></div>}
@@ -2644,6 +2740,11 @@ function OrderEditor({ form, me, forms, saveForms, onBack, balance, unsavedRef }
       {!locked && (
         <Panel className="mb-5">
           <div className="grid max-h-72 grid-cols-2 gap-2 overflow-y-auto p-3 sm:grid-cols-3">
+            <button onClick={togglePass} aria-pressed={passed}
+              className={`rounded-lg border border-dashed px-3 py-2.5 text-left ${passed ? "mo-chip-solid border-transparent" : "border-stone-400 bg-stone-50 mo-hover-card"}`}>
+              <span className="block text-sm font-semibold">{passed ? "已 PASS" : "PASS"}</span>
+              <span className={`block text-sm ${passed ? "" : "text-stone-500"}`}>{passed ? "再按一次取消" : "這次不訂"}</span>
+            </button>
             {menu.map((i) => (
               <button key={i.id} onClick={() => addLine(i)}
                 className="rounded-lg border border-stone-200 px-3 py-2.5 text-left mo-hover-card">
@@ -2657,8 +2758,11 @@ function OrderEditor({ form, me, forms, saveForms, onBack, balance, unsavedRef }
             <input className={inputCls + " min-w-0 sm:w-auto sm:flex-1"} value={custom.name} placeholder="品項"
               onChange={(e) => setCustom({ ...custom, name: e.target.value })} />
             <div className="flex gap-2 self-start">
-              <input className={inputCls + " w-24 tabular-nums"} type="number" value={custom.price} placeholder="價格"
-                onChange={(e) => setCustom({ ...custom, price: e.target.value })} />
+              {/* 寬度設在外層：inputCls 本身帶 w-full，直接在 input 上加 w-24 會被蓋掉，把「加入」擠成兩行 */}
+              <div className="w-24">
+                <input className={inputCls + " tabular-nums"} type="number" value={custom.price} placeholder="價格"
+                  onChange={(e) => setCustom({ ...custom, price: e.target.value })} />
+              </div>
               <Btn variant="quiet" onClick={() => {
                 if (!custom.name.trim()) return;
                 addLine({ name: custom.name.trim(), price: Number(custom.price) || 0 });
