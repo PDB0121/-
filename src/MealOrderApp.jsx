@@ -582,6 +582,7 @@ export default function MealOrderApp() {
   const [openFormId, setOpenFormId] = useState(null);
   const [syncedAt, setSyncedAt] = useState(null);
   const [syncing, setSyncing] = useState(false);
+  const unsavedOrder = useRef(false); // 由 OrderEditor 回報
 
   const refresh = useCallback(async (silent) => {
     if (!silent) setSyncing(true);
@@ -611,7 +612,13 @@ export default function MealOrderApp() {
   }, [refresh]);
 
   const saveUsers = async (next) => { setUsers(next); await saveState("users", next); };
-  const saveForms = async (next) => { setForms(next); await saveState("forms", next); };
+  // 回傳有沒有存成功。有給 rollback 的話，失敗時把畫面還原，免得看起來像已經存了
+  const saveForms = async (next, rollback) => {
+    setForms(next);
+    const ok = await saveState("forms", next);
+    if (!ok && rollback) setForms(rollback);
+    return ok;
+  };
   const saveTxs = async (next) => { setTxs(next); await saveState("tx", next); };
   const saveCfg = async (next) => { setCfg({ title: next.title }); await saveState("cfg", next); };
 
@@ -661,6 +668,20 @@ export default function MealOrderApp() {
 
   const exit = () => { setToken(null); setRole(null); setMeId(null); setOpenFormId(null); };
 
+  // 填單畫面有還沒送出的修改時，切走前先問一下
+  const leaveOrder = async (go) => {
+    if (unsavedOrder.current) {
+      const ok = await askConfirm({
+        title: "餐點還沒送出",
+        body: "現在離開的話，剛剛的修改不會保留。要保留請按「繼續填單」，再送出訂單。",
+        cancelLabel: "繼續填單", confirmLabel: "放棄修改並離開", danger: true,
+      });
+      if (!ok) return;
+    }
+    go();
+  };
+  const switchTab = (id) => leaveOrder(() => { setTab(id); setOpenFormId(null); });
+
   return (
     <div className="min-h-screen mo-bg-page pb-20 text-stone-900 sm:pb-0">
       <BrandStyles />
@@ -681,14 +702,14 @@ export default function MealOrderApp() {
             <button onClick={() => refresh(false)} title="重新整理" className="mo-icon-btn rounded-lg p-2 mo-text-ondark">
               <RefreshCw size={16} className={syncing ? "animate-spin" : ""} />
             </button>
-            <button onClick={exit} title="離開" className="mo-icon-btn rounded-lg p-2 mo-text-ondark">
+            <button onClick={() => leaveOrder(exit)} title="離開" className="mo-icon-btn rounded-lg p-2 mo-text-ondark">
               <LogOut size={16} />
             </button>
           </div>
         </div>
         <nav className="mx-auto hidden max-w-5xl gap-1 px-2 sm:flex">
           {nav.map((n) => (
-            <button key={n.id} onClick={() => { setTab(n.id); setOpenFormId(null); }}
+            <button key={n.id} onClick={() => switchTab(n.id)}
               className={`flex items-center gap-2 border-b-2 px-3 py-2.5 text-sm transition-colors ${tab === n.id ? "mo-tab-active" : "border-transparent mo-tab-inactive"}`}>
               <n.icon size={15} />{n.label}
             </button>
@@ -711,7 +732,7 @@ export default function MealOrderApp() {
         {role === "user" && tab === "order" && (
           openFormId
             ? <OrderEditor form={forms.find((f) => f.id === openFormId)} me={me} forms={forms} saveForms={saveForms}
-                onBack={() => setOpenFormId(null)} balance={balances[me.id] || 0} />
+                onBack={() => leaveOrder(() => setOpenFormId(null))} balance={balances[me.id] || 0} unsavedRef={unsavedOrder} />
             : <UserForms forms={forms} me={me} onOpen={setOpenFormId} />
         )}
         {role === "user" && tab === "wallet" && <UserWallet me={me} txs={txs} balance={balances[me.id] || 0} />}
@@ -725,7 +746,7 @@ export default function MealOrderApp() {
 
       <nav className="fixed bottom-0 left-0 right-0 z-30 flex border-t border-stone-200 bg-white sm:hidden">
         {nav.map((n) => (
-          <button key={n.id} onClick={() => { setTab(n.id); setOpenFormId(null); }}
+          <button key={n.id} onClick={() => switchTab(n.id)}
             className={`flex flex-1 flex-col items-center gap-1 py-2.5 text-xs ${tab === n.id ? "mo-bottomnav-active" : "text-stone-500"}`}>
             <n.icon size={18} />{n.label}
           </button>
@@ -2482,7 +2503,13 @@ function UserForms({ forms, me, onOpen }) {
 }
 
 /* ---------------- 訂餐者：填單 ---------------- */
-function OrderEditor({ form, me, forms, saveForms, onBack, balance }) {
+// 用來比對「畫面上的內容」和「進來時／最後一次送出的內容」是否一樣
+const orderSnapshot = (lines, note) => JSON.stringify([
+  lines.map((l) => [l.name, Number(l.price) || 0, l.qty, (l.note || "").trim()]),
+  note.trim(),
+]);
+
+function OrderEditor({ form, me, forms, saveForms, onBack, balance, unsavedRef }) {
   const existing = form ? form.orders.find((o) => o.userId === me.id) : null;
   const [lines, setLines] = useState(existing ? existing.lines.map((l) => ({ ...l, id: uid() })) : []);
   const [note, setNote] = useState(existing ? existing.note || "" : "");
@@ -2491,11 +2518,29 @@ function OrderEditor({ form, me, forms, saveForms, onBack, balance }) {
   // 畫面上的餐點是進來時的版本；記下當時管理員修改的時間，送出時發現又被改過就擋下來，免得蓋掉管理員的修改
   const loadedAdminEdit = useRef(existing ? existing.adminEditedAt || "" : "");
   const now = useNow();
+  const [baseline, setBaseline] = useState(() => orderSnapshot(lines, note));
+
+  const pastDeadline = !!form && deadlinePassed(form, now);
+  const locked = !!form && (form.closed || form.settled || pastDeadline);
+  // 有改過但還沒送出。表單鎖定後已經不能送出，就不用再提醒
+  const unsaved = !!form && !locked && orderSnapshot(lines, note) !== baseline;
+
+  // 讓外層的分頁列、離開按鈕知道現在能不能直接切走
+  useEffect(() => {
+    unsavedRef.current = unsaved;
+    return () => { unsavedRef.current = false; };
+  }, [unsaved, unsavedRef]);
+
+  // 重新整理或關閉網頁時，由瀏覽器跳出提醒
+  useEffect(() => {
+    if (!unsaved) return;
+    const warn = (e) => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [unsaved]);
 
   if (!form) return <Empty icon={FileText} title="找不到這張表單" action={<Btn onClick={onBack}>返回</Btn>} />;
 
-  const pastDeadline = deadlinePassed(form, now);
-  const locked = form.closed || form.settled || pastDeadline;
   const total = lines.reduce((s, l) => s + l.qty * l.price, 0);
 
   const addLine = (item) => {
@@ -2539,8 +2584,12 @@ function OrderEditor({ form, me, forms, saveForms, onBack, balance }) {
       const others = f.orders.filter((o) => o.userId !== me.id);
       return { ...f, orders: [...others, order] };
     });
-    await saveForms(next);
+    if (!(await saveForms(next, fresh.forms))) {
+      setSaved(false);
+      return askNotice("訂單沒有送出成功", "儲存失敗，你填的內容還留在畫面上。請檢查網路後，再按一次送出。");
+    }
     loadedAdminEdit.current = "";
+    setBaseline(orderSnapshot(lines, note));
     setSaved(true);
   };
 
@@ -2554,7 +2603,11 @@ function OrderEditor({ form, me, forms, saveForms, onBack, balance }) {
     if (f.closed || f.settled || deadlinePassed(f, serverNow())) {
       return askNotice(f.settled ? "表單已經結算" : "已經截止收單了", "現在不能再取消訂單，要更動請找管理員。");
     }
-    await saveForms(fresh.forms.map((x) => (x.id === form.id ? { ...x, orders: x.orders.filter((o) => o.userId !== me.id) } : x)));
+    const next = fresh.forms.map((x) => (x.id === form.id ? { ...x, orders: x.orders.filter((o) => o.userId !== me.id) } : x));
+    if (!(await saveForms(next, fresh.forms))) {
+      return askNotice("訂單沒有取消成功", "儲存失敗，請檢查網路後再試一次。");
+    }
+    unsavedRef.current = false; // 剛剛已經確認取消訂餐，返回時不用再問一次
     onBack();
   };
 
