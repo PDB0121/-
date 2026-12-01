@@ -721,7 +721,7 @@ export default function MealOrderApp() {
         {role === "admin" && tab === "forms" && (
           openFormId
             ? <AdminFormDetail form={forms.find((f) => f.id === openFormId)} users={users} balances={balances}
-                onBack={() => setOpenFormId(null)} saveForms={saveForms} forms={forms} txs={txs} saveTxs={saveTxs} />
+                onBack={() => setOpenFormId(null)} saveForms={saveForms} forms={forms} onRefresh={() => refresh(false)} />
             : <AdminForms forms={forms} saveForms={saveForms} onOpen={setOpenFormId} />
         )}
         {role === "admin" && tab === "daily" && <DailySettlement forms={forms} txs={txs} users={users} />}
@@ -1054,7 +1054,7 @@ function CreateForm({ open, onClose, onCreate }) {
 }
 
 /* ---------------- 管理員：表單詳情 ---------------- */
-function AdminFormDetail({ form, users, balances, onBack, forms, saveForms, txs, saveTxs }) {
+function AdminFormDetail({ form, users, balances, onBack, forms, saveForms, onRefresh }) {
   const [view, setView] = useState("items");
   const [editingMenu, setEditingMenu] = useState(false);
   const [editingOrder, setEditingOrder] = useState(null);
@@ -1148,22 +1148,18 @@ function AdminFormDetail({ form, users, balances, onBack, forms, saveForms, txs,
     const names = freshForm.orders.map((o) => `${o.userName} ${money(o.total)}`).join("\n");
     const ok = await askConfirm({ title: "確認扣款", body: `以下金額會從各自的儲值金扣除：\n\n${names}\n\n合計 ${money(freshTotal)}\n\n扣款後這張表單就會鎖住。`, confirmLabel: "確認扣款" });
     if (!ok) return;
-    // 確認框開著、等管理員點擊的這段時間也可能被別人（或另一個分頁）搶先結算，
-    // 真正寫入前再檢查一次最新狀態，避免同一張表單被結算兩次、重複扣款。
-    const latest = await fetchFresh();
-    if (!latest) return;
-    const latestForm = latest.forms.find((f) => f.id === form.id);
-    if (!latestForm || latestForm.settled) {
-      return askNotice("已經結算過了", "剛剛確認的同時，這張表單已經被結算了，不用重複操作。");
+    // 寫入交給伺服器一次完成（扣款和結算標記一起成功或一起失敗）；有沒有被搶先結算也由伺服器在寫入前檢查
+    const r = await adminApi("/settle-form", { method: "POST", body: { formId: form.id } });
+    if (r.status === 401) return;
+    await onRefresh();
+    if (!r.ok) {
+      const unknown = r.status === 0 || r.status >= 500; // 連線中斷或伺服器出錯：不確定有沒有寫進去
+      return askNotice(
+        unknown ? "無法確認結算結果" : "沒有完成結算",
+        unknown ? `${r.data.error || "伺服器錯誤"}\n可以放心再按一次結算，不會重複扣款。` : r.data.error
+      );
     }
-    const stamp = new Date().toISOString();
-    const newTxs = latestForm.orders.map((o) => ({
-      id: uid(), userId: o.userId, userName: o.userName, date: latestForm.date, ts: stamp,
-      amount: -o.total, type: "order", reason: latestForm.title, formId: latestForm.id,
-      items: o.lines.map((l) => ({ name: l.name, note: l.note || "", qty: l.qty, price: l.price })),
-    }));
-    await saveTxs([...newTxs, ...latest.tx]);
-    await saveForms(latest.forms.map((f) => (f.id === latestForm.id ? { ...f, settled: true, closed: true, settledAt: stamp } : f)));
+    if (r.data.repaired) await askNotice("已補上結算標記", "這張表單之前已經扣過款，這次只標記為已結算，沒有重複扣款。");
   };
 
   const removeOrder = async (oid) => {
