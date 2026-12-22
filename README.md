@@ -58,7 +58,7 @@ Vercel KV 已經停用，現在改用 Marketplace 上的 Redis（背後一樣是
 
 1. 到 https://aistudio.google.com/apikey 建立一組 Gemini API 金鑰。
 2. 到 Vercel 專案的 **Settings → Environment Variables** 新增 `GEMINI_API_KEY`，值貼上金鑰。
-3. （選用）想換模型的話，再加 `GEMINI_MODEL`，預設是 `gemini-3.8-flash`。
+3. （選用）想換模型的話，再加 `GEMINI_MODEL`，預設是 `gemini-3.8-flash`。Google 忙線時會自動重試，再不行就改用備用模型 `GEMINI_FALLBACK_MODEL`（預設 `gemini-3.6-flash`）。
 4. 到 **Deployments** 重新部署一次。
 
 設定好之後，管理員在「新增表單」或「編輯品項」上傳菜單照片，按 **AI 辨識菜單** 就會把品項和價格加到清單裡。金鑰只放在伺服器端，不會傳到瀏覽器。AI 可能看錯字或價格，儲存前請對照照片檢查一次。沒設定金鑰時，按鈕會提示要先設定，其他功能不受影響。

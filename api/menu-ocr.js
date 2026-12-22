@@ -71,30 +71,56 @@ export default async function handler(req, res) {
     const img = decodeImage(dataUrl);
     if (!img) { res.status(400).json({ error: "找不到可以辨識的菜單照片。" }); return; }
 
-    const model = process.env.GEMINI_MODEL || "gemini-3.8-flash";
-    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-      body: JSON.stringify({
-        contents: [{
-          role: "user",
-          parts: [
-            { inline_data: { mime_type: img.mime, data: img.buffer.toString("base64") } },
-            { text: PROMPT },
-          ],
-        }],
-        generationConfig: { responseMimeType: "application/json", responseSchema: SCHEMA, temperature: 0 },
-      }),
+    // Google 忙線（503）、暫時錯誤（500）或短時間內太多次（429）時：同一個模型等一下再試一次，
+    // 還是不行就換備用模型。主模型可用 GEMINI_MODEL、備用模型可用 GEMINI_FALLBACK_MODEL 調整。
+    const primary = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+    const fallback = process.env.GEMINI_FALLBACK_MODEL || "gemini-3.6-flash";
+    const models = [...new Set([primary, fallback].filter(Boolean))];
+    const payload = JSON.stringify({
+      contents: [{
+        role: "user",
+        parts: [
+          { inline_data: { mime_type: img.mime, data: img.buffer.toString("base64") } },
+          { text: PROMPT },
+        ],
+      }],
+      generationConfig: { responseMimeType: "application/json", responseSchema: SCHEMA, temperature: 0 },
     });
+    const callGemini = async (m) => {
+      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+        body: payload,
+      });
+      return { r: resp, body: await resp.json().catch(() => ({})), model: m };
+    };
+    const retryable = (status) => status === 503 || status === 500 || status === 429;
 
-    const body = await r.json().catch(() => ({}));
+    let attempt;
+    let busy = null; // 最後一次「忙線」的結果；備用模型不存在時，回報忙線比回報「找不到模型」更貼切
+    outer:
+    for (const m of models) {
+      for (let i = 0; i < 2; i++) {
+        attempt = await callGemini(m);
+        if (attempt.r.ok) break outer;
+        console.error("menu-ocr gemini error", attempt.r.status, m, attempt.body && attempt.body.error && attempt.body.error.message);
+        if (retryable(attempt.r.status)) busy = attempt;
+        if (attempt.r.status === 404) break;             // 這個模型不存在，直接換下一個
+        if (!retryable(attempt.r.status)) break outer;   // 金鑰錯誤這類問題，換模型也沒用
+        if (i === 0) await new Promise((ok) => setTimeout(ok, 1500));
+      }
+    }
+    if (!attempt.r.ok && attempt.r.status === 404 && busy) attempt = busy;
+    const { r, body } = attempt;
+    const model = attempt.model;
     if (!r.ok) {
-      // 只把狀態記在伺服器紀錄，畫面上給好懂的說明
-      console.error("menu-ocr gemini error", r.status, body && body.error && body.error.message);
+      // 詳細狀態已經記在伺服器紀錄，畫面上給好懂的說明
       const msg = r.status === 400 || r.status === 403
         ? "Google 拒絕了這次請求，請確認 GEMINI_API_KEY 是否正確、有沒有開啟 Gemini API。"
         : r.status === 429
           ? "AI 辨識的使用量暫時用完了，請稍後再試。"
+          : r.status === 503 || r.status === 500
+            ? "Google 的 AI 現在太忙（使用的人太多），已經自動重試過還是不行，請過幾分鐘再按一次。"
           : r.status === 404
             ? `找不到模型「${model}」，請檢查 GEMINI_MODEL 設定。`
             : "AI 辨識暫時失敗，請稍後再試。";
