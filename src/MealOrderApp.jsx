@@ -174,6 +174,28 @@ const formClosed = (f, now) => !!f.closed || deadlinePassed(f, now);
 const formPasses = (f) => (f.passes || []).filter((p) => !f.orders.some((o) => o.userId === p.userId));
 
 // 每秒更新一次的「現在時間」（伺服器時間），讓截止時間一到畫面就自動鎖定
+// 訂餐次數：已結算的訂餐扣款（每張表單一人一筆，表單刪掉後紀錄還在）＋還沒結算的表單裡有他的訂單。
+// 同一張表單只算一次。回傳 { userId: { total, pending } }，pending＝其中還沒結算的次數
+function countOrders(txs, forms) {
+  const m = {};
+  const seen = new Set();
+  const add = (userId, formKey, pending) => {
+    const k = `${userId}|${formKey}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    const c = m[userId] || (m[userId] = { total: 0, pending: 0 });
+    c.total += 1;
+    if (pending) c.pending += 1;
+  };
+  txs.forEach((t, i) => { if (t.type === "order") add(t.userId, t.formId || `tx:${t.id || i}`, false); });
+  forms.forEach((f) => {
+    if (f.settled) return;
+    (f.orders || []).forEach((o) => add(o.userId, f.id, true));
+  });
+  return m;
+}
+const fmtOrderCount = (c) => `訂餐 ${c ? c.total : 0} 次${c && c.pending ? `（含 ${c.pending} 次未結算）` : ""}`;
+
 function useNow() {
   const [now, setNow] = useState(serverNow);
   useEffect(() => {
@@ -770,7 +792,7 @@ export default function MealOrderApp() {
             : <AdminForms forms={forms} saveForms={saveForms} onOpen={setOpenFormId} />
         )}
         {role === "admin" && tab === "daily" && <DailySettlement forms={forms} txs={txs} users={users} />}
-        {role === "admin" && tab === "people" && <People users={users} balances={balances} txs={txs} saveUsers={saveUsers} saveTxs={saveTxs} onRefresh={() => refresh(false)} />}
+        {role === "admin" && tab === "people" && <People users={users} balances={balances} txs={txs} forms={forms} saveUsers={saveUsers} saveTxs={saveTxs} onRefresh={() => refresh(false)} />}
         {role === "admin" && tab === "ledger" && <AdminLedger txs={txs} users={users} onRefresh={() => refresh(false)} />}
         {role === "admin" && tab === "settings" && <SettingsPane cfg={cfg} saveCfg={saveCfg} onWipe={async () => { await saveForms([]); await saveTxs([]); await saveUsers([]); }} />}
 
@@ -780,7 +802,7 @@ export default function MealOrderApp() {
                 onBack={() => leaveOrder(() => setOpenFormId(null))} balance={balances[me.id] || 0} unsavedRef={unsavedOrder} />
             : <UserForms forms={forms} me={me} onOpen={setOpenFormId} />
         )}
-        {role === "user" && tab === "wallet" && <UserWallet me={me} txs={txs} balance={balances[me.id] || 0} />}
+        {role === "user" && tab === "wallet" && <UserWallet me={me} txs={txs} forms={forms} balance={balances[me.id] || 0} />}
 
         {syncedAt && (
           <p className="mt-8 text-center text-xs text-stone-400">
@@ -1817,7 +1839,7 @@ function RenameModal({ user, onClose, onDone }) {
   );
 }
 
-function People({ users, balances, txs, saveUsers, saveTxs, onRefresh }) {
+function People({ users, balances, txs, forms, saveUsers, saveTxs, onRefresh }) {
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState("");
   const [initial, setInitial] = useState("");
@@ -1827,6 +1849,8 @@ function People({ users, balances, txs, saveUsers, saveTxs, onRefresh }) {
   const [addBusy, setAddBusy] = useState(false);
 
   const closeAdd = () => { setAdding(false); setAddErr(""); };
+
+  const orderCounts = useMemo(() => countOrders(txs, forms), [txs, forms]);
 
   const addUser = async () => {
     const n = name.trim();
@@ -1914,6 +1938,7 @@ function People({ users, balances, txs, saveUsers, saveTxs, onRefresh }) {
                     <p className={`text-sm tabular-nums ${b < 0 ? "text-red-800" : b < 100 ? "mo-text-mid" : "text-stone-500"}`}>
                       餘額 {money(b)}{b < 0 ? "　已透支" : b < 100 ? "　該儲值了" : ""}
                     </p>
+                    <p className="text-xs tabular-nums text-stone-500">{fmtOrderCount(orderCounts[u.id])}</p>
                   </div>
                   <Btn size="sm" variant="quiet" onClick={() => setTarget(u)}>調整儲值金</Btn>
                   <button onClick={() => toggleHidden(u)} title={u.hidden ? "取消隱藏（讓他出現在「我要訂餐」名單）" : "隱藏（不出現在「我要訂餐」名單）"}
@@ -2836,9 +2861,10 @@ function OrderEditor({ form, me, forms, saveForms, onBack, balance, unsavedRef }
 }
 
 /* ---------------- 訂餐者：我的帳戶 ---------------- */
-function UserWallet({ me, txs, balance }) {
+function UserWallet({ me, txs, forms, balance }) {
   const mine = txs.filter((t) => t.userId === me.id).sort((a, b) => (b.ts || "").localeCompare(a.ts || ""));
   const spent = mine.filter((t) => t.amount < 0).reduce((s, t) => s + t.amount, 0);
+  const orderCount = countOrders(mine, forms.map((f) => ({ ...f, orders: (f.orders || []).filter((o) => o.userId === me.id) })))[me.id];
 
   return (
     <div>
@@ -2847,7 +2873,7 @@ function UserWallet({ me, txs, balance }) {
       <div className="mb-5 rounded-xl mo-bg-solid p-6">
         <p className="text-sm mo-text-ondark">目前餘額</p>
         <p className={`mt-1 text-4xl font-semibold tabular-nums ${balance < 0 ? "text-red-200" : "text-white"}`}>{money(balance)}</p>
-        <p className="mt-3 text-sm mo-text-ondark tabular-nums">累計消費 {money(Math.abs(spent))}</p>
+        <p className="mt-3 text-sm mo-text-ondark tabular-nums">累計消費 {money(Math.abs(spent))}　{fmtOrderCount(orderCount)}</p>
         {balance < 0 && <p className="mt-3 rounded-lg bg-red-900 px-3 py-2 text-sm text-red-100">餘額已透支，記得找管理員儲值。</p>}
       </div>
 
