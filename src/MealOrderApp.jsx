@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from "react"
 import {
   Utensils, Users, Wallet, Receipt, Shield, User, RefreshCw, Plus, Minus,
   Trash2, Check, X, ChevronLeft, Upload, Loader2, ClipboardList, Calendar,
-  Lock, LogOut, Settings, Search, FileText, ImageIcon, CircleDollarSign, Copy, Download, Edit3, Clock, ExternalLink, Eye, EyeOff,
+  Lock, LogOut, Settings, Search, FileText, ImageIcon, CircleDollarSign, Copy, Download, Edit3, Clock, ExternalLink, Eye, EyeOff, Sparkles,
 } from "lucide-react";
 
 /* ---------------- storage ----------------
@@ -566,6 +566,39 @@ function ItemRows({ items, setItems, emptyHint }) {
   );
 }
 
+/* AI 辨識菜單：把照片送到伺服器（伺服器再問 Google Gemini），辨識出的品項加到清單後面。
+   名稱已經在清單裡的就跳過，不會蓋掉管理員改過的價格。辨識結果一定要人工檢查一次。 */
+function AiMenuButton({ image, formId, items, setItems, disabled }) {
+  const [state, setState] = useState({ busy: false, msg: "", error: false });
+  const canRun = !!(image || formId) && !disabled && !state.busy;
+  const run = async () => {
+    setState({ busy: true, msg: "", error: false });
+    const r = await adminApi("/menu-ocr", { method: "POST", body: image ? { image } : { formId } });
+    if (!r.ok) return setState({ busy: false, msg: (r.data && r.data.error) || "AI 辨識失敗，請稍後再試。", error: true });
+    const found = Array.isArray(r.data.items) ? r.data.items : [];
+    if (found.length === 0) return setState({ busy: false, msg: "沒有辨識出任何品項，可以換一張更清楚的照片，或手動輸入。", error: true });
+    const names = new Set(items.map((i) => String(i.name).trim()));
+    const fresh = found.filter((i) => !names.has(i.name)).map((i) => ({ id: uid(), name: i.name, price: i.price, group: i.group || "" }));
+    // 順便拿掉沒填名稱也沒填價格的空白列
+    setItems((prev) => [...prev.filter((i) => String(i.name).trim() || i.price), ...fresh.filter((i) => !prev.some((p) => String(p.name).trim() === i.name))]);
+    const skipped = found.length - fresh.length;
+    setState({
+      busy: false, error: false,
+      msg: `AI 辨識出 ${found.length} 項${skipped > 0 ? `，其中 ${skipped} 項清單裡已經有了所以略過` : ""}。AI 可能看錯，請對照照片檢查名稱和價格再儲存。`,
+    });
+  };
+  return (
+    <div>
+      <Btn size="sm" variant="quiet" disabled={!canRun} onClick={run}>
+        {state.busy ? <><Loader2 size={14} className="animate-spin" />AI 辨識中…</> : <><Sparkles size={14} />AI 辨識菜單</>}
+      </Btn>
+      {state.msg && (
+        <p className={`mt-2 rounded-lg px-3 py-2 text-left text-sm ${state.error ? "bg-red-50 text-red-800" : "bg-amber-50 text-amber-900"}`}>{state.msg}</p>
+      )}
+    </div>
+  );
+}
+
 /* 把原圖縮小成適合長期保存在共用儲存空間的大小，避免多張表單疊起來超過容量上限 */
 function resizeImage(dataUrl, maxDim = 1280, quality = 0.72) {
   return new Promise((resolve) => {
@@ -1103,7 +1136,8 @@ function CreateForm({ open, onClose, onCreate }) {
         <Btn variant="accent" disabled={busy} onClick={() => fileRef.current && fileRef.current.click()}>
           {busy ? <><Loader2 size={16} className="animate-spin" />處理中</> : <><Upload size={16} />上傳菜單照片</>}
         </Btn>
-        <p className="mt-2 text-xs text-stone-500">拍一張菜單方便大家填單時對照，品項與價格請在下面手動輸入。</p>
+        <p className="mt-2 text-xs text-stone-500">拍一張菜單方便大家填單時對照。上傳後可以按「AI 辨識菜單」自動帶出品項與價格，也可以在下面手動輸入。</p>
+        {preview && <div className="mt-3"><AiMenuButton image={preview} items={items} setItems={setItems} disabled={busy} /></div>}
       </div>
 
       {err && <p className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-800">{err}</p>}
@@ -1608,6 +1642,12 @@ function MenuEditModal({ open, onClose, form, onSave }) {
             {shownPhoto && <button onClick={() => { setNewPhoto(null); setPhotoRemoved(true); }} className="text-left text-xs text-stone-400 hover:text-red-800">移除照片</button>}
           </div>
         </div>
+        {shownPhoto && (
+          <div className="mt-3">
+            <AiMenuButton key={newPhoto ? "new" : "saved"} image={newPhoto || undefined} formId={newPhoto ? undefined : form.id}
+              items={items} setItems={setItems} disabled={busy} />
+          </div>
+        )}
       </div>
 
       <div className="mb-5">

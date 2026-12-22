@@ -1,12 +1,13 @@
 # 今天吃什麼 — 訂餐 App
 
-從 Claude Artifact 版本轉換而來的獨立網站，前端用 Vite + React，資料存在共用的 Redis 資料庫（所有人共用同一份）。部署到 Vercel 之後，任何人點連結就能用，不需要 Claude 帳號或登入。菜單照片可以上傳給大家對照，但品項與價格是手動輸入，不含自動辨識。
+從 Claude Artifact 版本轉換而來的獨立網站，前端用 Vite + React，資料存在共用的 Redis 資料庫（所有人共用同一份）。部署到 Vercel 之後，任何人點連結就能用，不需要 Claude 帳號或登入。菜單照片可以上傳給大家對照；品項與價格可以手動輸入，也可以用 AI（Google Gemini）辨識照片自動帶出（選用，要另外設定金鑰）。
 
 ## 專案結構
 
 ```
 src/MealOrderApp.jsx     所有畫面與邏輯（表單、成員儲值、結算…）
 api/state.js             讀寫共用資料（成員/表單/交易/設定）— 存在 Redis
+api/menu-ocr.js          AI 辨識菜單照片（呼叫 Google Gemini，只有管理員能用）
 ```
 
 ## 部署到 Vercel（一次性設定，之後改程式碼會自動重新部署）
@@ -52,6 +53,15 @@ Vercel KV 已經停用，現在改用 Marketplace 上的 Redis（背後一樣是
 完成後 Vercel 會給你一個網址，例如 `https://meal-order-app-xxxx.vercel.app`，把這個連結分享出去，任何人點開就能用，不需要登入。
 
 之後想換網域，可以在 Vercel 的 **Settings → Domains** 綁自訂網域。
+
+### 6. （選用）開啟 AI 辨識菜單
+
+1. 到 https://aistudio.google.com/apikey 建立一組 Gemini API 金鑰。
+2. 到 Vercel 專案的 **Settings → Environment Variables** 新增 `GEMINI_API_KEY`，值貼上金鑰。
+3. （選用）想換模型的話，再加 `GEMINI_MODEL`，預設是 `gemini-3.8-flash`。
+4. 到 **Deployments** 重新部署一次。
+
+設定好之後，管理員在「新增表單」或「編輯品項」上傳菜單照片，按 **AI 辨識菜單** 就會把品項和價格加到清單裡。金鑰只放在伺服器端，不會傳到瀏覽器。AI 可能看錯字或價格，儲存前請對照照片檢查一次。沒設定金鑰時，按鈕會提示要先設定，其他功能不受影響。
 
 ## 首次使用
 
